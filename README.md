@@ -51,6 +51,11 @@ For demo mode without an API key (uses pre-cached responses):
 TIEOUT_USE_CACHE=1 uvicorn backend.main:app --reload
 ```
 
+Security defaults keep local demos simple while avoiding open public mutation routes:
+
+- Browser CORS access is limited to localhost by default. Set `TIEOUT_ALLOWED_ORIGINS` to a comma-separated list of exact deployed frontend origins when needed.
+- Set `TIEOUT_ENV=production` (or `TIEOUT_REQUIRE_API_KEY=1`) and `TIEOUT_API_KEY` before deploying publicly. In that mode, `POST /api/upload`, `POST /api/generate-video`, and `POST /api/reset` require the key as `X-API-Key` or `Authorization: Bearer`.
+
 Then upload files via the API:
 
 ```bash
