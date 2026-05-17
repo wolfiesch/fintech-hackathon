@@ -8,9 +8,11 @@ the TieOut agent, and exposes the accumulated engagement memory.
 from __future__ import annotations
 
 import logging
+import os
+from hmac import compare_digest
 import traceback
 
-from fastapi import FastAPI, File, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -28,13 +30,71 @@ app = FastAPI(
     version="0.1.0",
 )
 
-# Allow Lovable frontend (and any localhost dev server) to connect
+LOCAL_ENVIRONMENTS = {"local", "dev", "development", "test", "testing", "demo"}
+LOCALHOST_ORIGIN_REGEX = r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$"
+
+
+def _split_env_list(value: str) -> list[str]:
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def _current_environment() -> str:
+    return (
+        os.environ.get("TIEOUT_ENV")
+        or os.environ.get("APP_ENV")
+        or os.environ.get("ENVIRONMENT")
+        or "local"
+    ).lower()
+
+
+def _mutation_auth_enabled() -> bool:
+    force_auth = os.environ.get("TIEOUT_REQUIRE_API_KEY", "").lower() in {"1", "true", "yes", "on"}
+    return force_auth or _current_environment() not in LOCAL_ENVIRONMENTS
+
+
+def _bearer_token(authorization: str | None) -> str | None:
+    if not authorization:
+        return None
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer":
+        return None
+    return token.strip() or None
+
+
+async def require_mutation_api_key(
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+    authorization: str | None = Header(default=None),
+) -> None:
+    """Require API-key auth for state-changing routes outside local demo use."""
+    if not _mutation_auth_enabled():
+        return
+
+    expected_key = os.environ.get("TIEOUT_API_KEY", "").strip()
+    if not expected_key:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="TIEOUT_API_KEY must be configured before enabling public mutation routes.",
+        )
+
+    provided_key = (x_api_key or "").strip() or _bearer_token(authorization)
+    if not provided_key or not compare_digest(provided_key, expected_key):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Valid API key required.",
+            headers={"WWW-Authenticate": "ApiKey"},
+        )
+
+
+allowed_origins = _split_env_list(os.environ.get("TIEOUT_ALLOWED_ORIGINS", ""))
+
+# Default to localhost-only browser access; deployments can opt into exact origins.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=allowed_origins,
+    allow_origin_regex=None if allowed_origins else LOCALHOST_ORIGIN_REGEX,
     allow_credentials=True,
     allow_methods=["*"],
-    allow_headers=["*"],
+    allow_headers=["Authorization", "Content-Type", "X-API-Key"],
 )
 
 # Global state - single engagement per server instance
@@ -53,7 +113,7 @@ async def root():
     }
 
 
-@app.post("/api/upload")
+@app.post("/api/upload", dependencies=[Depends(require_mutation_api_key)])
 async def upload_document(file: UploadFile = File(...)):
     """
     Upload a financial document for analysis.
@@ -160,7 +220,7 @@ async def get_entities():
     }
 
 
-@app.post("/api/generate-video")
+@app.post("/api/generate-video", dependencies=[Depends(require_mutation_api_key)])
 async def generate_video():
     """Trigger MiniMax video briefing of findings."""
     status = await check_minimax_status()
@@ -182,7 +242,7 @@ async def generate_video():
     return result
 
 
-@app.post("/api/reset")
+@app.post("/api/reset", dependencies=[Depends(require_mutation_api_key)])
 async def reset_engagement():
     """Clear memory and start a new engagement."""
     memory.reset()
